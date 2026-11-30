@@ -1,0 +1,134 @@
+{
+  "before_shape": [
+    8500,
+    12
+  ],
+  "after_cleaned_shape": [
+    8500,
+    15
+  ],
+  "encoded_feature_count": 36,
+  "selected_feature_count": 16,
+  "missing_values_before": {
+    "Item_Weight": 1660,
+    "Outlet_Size": 2408
+  },
+  "total_missing_before": 4068,
+  "missing_values_after": {},
+  "total_missing_after": 0,
+  "zero_visibility_anomalies_before": 514,
+  "zero_visibility_anomalies_after": 0,
+  "fat_content_labels_before": {
+    "Low Fat": 4784,
+    "Regular": 1976,
+    "LF": 869,
+    "low fat": 501,
+    "reg": 370
+  },
+  "fat_content_labels_after": {
+    "Low Fat": 4544,
+    "Regular": 2346,
+    "Non-Edible": 1610
+  },
+  "engineered_features": [
+    "Outlet_Age",
+    "Item_Category",
+    "MRP_Tier"
+  ],
+  "mrp_tier_distribution": {
+    "Medium": 2481,
+    "High": 2361,
+    "Very High": 2251,
+    "Low": 1407
+  },
+  "selected_features_top_k": [
+    "Item_MRP",
+    "Outlet_Type_Grocery Store",
+    "Outlet_Type_Supermarket Type3",
+    "Outlet_Size_Small",
+    "Outlet_Size_Medium",
+    "Outlet_Location_Type_Tier 3",
+    "Outlet_Location_Type_Tier 1",
+    "Outlet_Age",
+    "Item_Visibility",
+    "Outlet_Size_High",
+    "Item_Type_Soft Drinks",
+    "Item_Category_DR",
+    "Item_Type_Breakfast",
+    "Item_Category_FD",
+    "Outlet_Type_Supermarket Type1",
+    "Item_Type_Baking Goods"
+  ],
+  "top_10_feature_scores": [
+    {
+      "Feature": "Item_MRP",
+      "F_Score": 6036.628,
+      "P_Value": 0.0,
+      "Mutual_Info": 0.4179,
+      "Selected_TopK": true
+    },
+    {
+      "Feature": "Outlet_Type_Grocery Store",
+      "F_Score": 1919.854,
+      "P_Value": 0.0,
+      "Mutual_Info": 0.2086,
+      "Selected_TopK": true
+    },
+    {
+      "Feature": "Outlet_Type_Supermarket Type3",
+      "F_Score": 1688.724,
+      "P_Value": 0.0,
+      "Mutual_Info": 0.0794,
+      "Selected_TopK": true
+    },
+    {
+      "Feature": "Outlet_Size_Small",
+      "F_Score": 1010.817,
+      "P_Value": 0.0,
+      "Mutual_Info": 0.0766,
+      "Selected_TopK": true
+    },
+    {
+      "Feature": "Outlet_Size_Medium",
+      "F_Score": 745.933,
+      "P_Value": 0.0,
+      "Mutual_Info": 0.0521,
+      "Selected_TopK": true
+    },
+    {
+      "Feature": "Outlet_Location_Type_Tier 3",
+      "F_Score": 237.066,
+      "P_Value": 0.0,
+      "Mutual_Info": 0.0391,
+      "Selected_TopK": true
+    },
+    {
+      "Feature": "Outlet_Location_Type_Tier 1",
+      "F_Score": 218.478,
+      "P_Value": 0.0,
+      "Mutual_Info": 0.0154,
+      "Selected_TopK": true
+    },
+    {
+      "Feature": "Outlet_Age",
+      "F_Score": 163.11,
+      "P_Value": 0.0,
+      "Mutual_Info": 0.19,
+      "Selected_TopK": true
+    },
+    {
+      "Feature": "Item_Visibility",
+      "F_Score": 112.046,
+      "P_Value": 0.0,
+      "Mutual_Info": 0.0271,
+      "Selected_TopK": true
+    },
+    {
+      "Feature": "Outlet_Size_High",
+      "F_Score": 74.053,
+      "P_Value": 0.0,
+      "Mutual_Info": 0.0122,
+      "Selected_TopK": true
+    }
+  ]
+}

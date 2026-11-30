@@ -1,0 +1,7 @@
+Model,Stage,Test_R2,Test_RMSE,Test_MAE,Test_MAPE_Pct,CV_5Fold_R2,CV_5Fold_RMSE
+Multiple Linear Regression,Before (Minimally Cleaned Raw),0.741,827.09,614.68,62.04,0.7364,832.4
+Multiple Linear Regression,After (Full KDD + SelectKBest),0.7423,825.07,613.33,62.03,0.7368,831.73
+Decision Tree Regressor,Before (Minimally Cleaned Raw),0.7165,865.31,610.85,38.95,0.6819,914.4
+Decision Tree Regressor,After (Full KDD + SelectKBest),0.7845,754.55,529.29,35.28,0.7868,748.28
+KNN Regressor,Before (Minimally Cleaned Raw),0.7154,866.99,620.2,48.41,0.7073,876.04
+KNN Regressor,After (Full KDD + SelectKBest),0.79,744.8,531.17,38.82,0.7816,757.32

@@ -1,0 +1,17 @@
+Feature,Importance,Importance_Pct
+Item_MRP,0.5346,53.46
+Outlet_Type_Grocery Store,0.258,25.8
+Outlet_Type_Supermarket Type3,0.1089,10.89
+Outlet_Age,0.0903,9.03
+Outlet_Size_High,0.0048,0.48
+Item_Visibility,0.0019,0.19
+Item_Category_FD,0.0012,0.12
+Item_Type_Baking Goods,0.0001,0.01
+Outlet_Size_Small,0.0001,0.01
+Item_Category_DR,0.0,0.0
+Item_Type_Breakfast,0.0,0.0
+Item_Type_Soft Drinks,0.0,0.0
+Outlet_Location_Type_Tier 1,0.0,0.0
+Outlet_Size_Medium,0.0,0.0
+Outlet_Location_Type_Tier 3,0.0,0.0
+Outlet_Type_Supermarket Type1,0.0,0.0

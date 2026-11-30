@@ -1,0 +1,5 @@
+Model,Tuned_Hyperparameters,Test_R2,Test_RMSE,Test_MAE,Test_MAPE_Pct,CV_5Fold_R2,CV_5Fold_RMSE,CV_5Fold_MAE,CV_5Fold_MAPE_Pct
+Random Forest Regressor,"n_estimators=150, max_depth=6, min_samples_leaf=15",0.793,739.45,520.2,35.04,0.7914,740.17,522.21,37.9
+KNN Regressor,"k=27, weights=uniform",0.79,744.8,531.17,38.82,0.7816,757.32,541.93,42.4
+Decision Tree Regressor,"max_depth=7, min_samples_leaf=35",0.7845,754.55,529.29,35.28,0.7868,748.28,527.85,38.2
+Multiple Linear Regression,Default OLS,0.7423,825.07,613.33,62.03,0.7368,831.73,615.1,70.03
