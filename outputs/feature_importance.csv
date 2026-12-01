@@ -1,17 +1,37 @@
 Feature,Importance,Importance_Pct
-Item_MRP,0.5346,53.46
-Outlet_Type_Grocery Store,0.258,25.8
-Outlet_Type_Supermarket Type3,0.1089,10.89
-Outlet_Age,0.0903,9.03
-Outlet_Size_High,0.0048,0.48
-Item_Visibility,0.0019,0.19
-Item_Category_FD,0.0012,0.12
-Item_Type_Baking Goods,0.0001,0.01
-Outlet_Size_Small,0.0001,0.01
-Item_Category_DR,0.0,0.0
-Item_Type_Breakfast,0.0,0.0
-Item_Type_Soft Drinks,0.0,0.0
-Outlet_Location_Type_Tier 1,0.0,0.0
-Outlet_Size_Medium,0.0,0.0
-Outlet_Location_Type_Tier 3,0.0,0.0
-Outlet_Type_Supermarket Type1,0.0,0.0
+Store_DOW_Promo_Mean,0.6982,69.82
+Store_Promo_Mean,0.1575,15.75
+Store_DOW_Mean,0.0451,4.51
+DayOfYear,0.0316,3.16
+Day,0.0213,2.13
+WeekOfYear,0.0116,1.16
+Month,0.0048,0.48
+Store_Mean_Sales,0.0045,0.45
+Year,0.0037,0.37
+DayOfWeek,0.0027,0.27
+CompetitionOpenMonths,0.0021,0.21
+CompetitionDistance,0.0021,0.21
+Promo_x_Store_Mean,0.0021,0.21
+CompetitionDistance_Log,0.002,0.2
+Store,0.002,0.2
+IsMonthEnd,0.0016,0.16
+Promo2OpenMonths,0.0016,0.16
+SchoolHoliday,0.001,0.1
+IsMonthStart,0.001,0.1
+Assortment_a,0.0006,0.06
+Assortment_c,0.0005,0.05
+IsPromo2Month,0.0004,0.04
+StoreType_a,0.0004,0.04
+StoreType_d,0.0003,0.03
+Promo2,0.0003,0.03
+Promo,0.0002,0.02
+Has_Competition_Info,0.0002,0.02
+IsWeekend,0.0002,0.02
+StoreType_c,0.0002,0.02
+StoreType_b,0.0001,0.01
+Assortment_b,0.0001,0.01
+Promo_x_Weekend,0.0,0.0
+StateHoliday_Christmas,0.0,0.0
+StateHoliday_Easter,0.0,0.0
+StateHoliday_None,0.0,0.0
+StateHoliday_Public,0.0,0.0

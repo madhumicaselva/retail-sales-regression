@@ -1,4 +1,4 @@
-"""Automated verification tests for the Retail Sales Regression KDD pipeline."""
+"""Automated verification tests for the Rossmann Retail Sales Regression KDD pipeline."""
 
 from __future__ import annotations
 
@@ -6,14 +6,16 @@ import json
 from pathlib import Path
 
 import joblib
+import numpy as np
 import pandas as pd
 
-from src.data_loader import REQUIRED_COLUMNS, load_retail_dataset
+from src.data_loader import REQUIRED_STORE_COLUMNS, REQUIRED_TRAIN_COLUMNS, load_retail_dataset
 from src.preprocessing import (
     PREPROCESSED_DATA_PATH,
     PREPROCESSING_SUMMARY_PATH,
-    BigMartCleanerAndFeatureEngineer,
+    RossmannCleanerAndFeatureEngineer,
     TARGET_COL,
+    filter_active_store_days,
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -23,28 +25,42 @@ PLOTS_DIR = OUTPUTS_DIR / "plots"
 
 def test_raw_dataset_schema_and_defects():
     raw_df, _ = load_retail_dataset()
-    assert len(raw_df) == 8500
-    assert REQUIRED_COLUMNS.issubset(set(raw_df.columns))
-    assert raw_df["Item_Weight"].isna().sum() > 0
-    assert raw_df["Outlet_Size"].isna().sum() > 0
-    assert (raw_df["Item_Visibility"] == 0).sum() > 0
+    assert len(raw_df) == 1_017_209
+    assert REQUIRED_TRAIN_COLUMNS.issubset(set(raw_df.columns))
+    assert REQUIRED_STORE_COLUMNS.issubset(set(raw_df.columns))
+    assert raw_df["CompetitionDistance"].isna().sum() > 0
+    assert raw_df["Promo2SinceYear"].isna().sum() > 0
+    assert (raw_df["Open"] == 0).sum() > 0
 
 
-def test_kdd_cleaner_eliminates_missing_zeros_and_dirty_labels():
+def test_kdd_cleaner_eliminates_missing_and_engineers_features():
     raw_df, _ = load_retail_dataset()
-    X = raw_df.drop(columns=[TARGET_COL])
-    cleaner = BigMartCleanerAndFeatureEngineer()
-    cleaned_X = cleaner.fit_transform(X)
+    active_sample = filter_active_store_days(raw_df).head(5000)
+    X = active_sample.drop(columns=[TARGET_COL])
+    y = active_sample[TARGET_COL]
 
-    assert cleaned_X["Item_Weight"].isna().sum() == 0
-    assert cleaned_X["Outlet_Size"].isna().sum() == 0
-    assert (cleaned_X["Item_Visibility"] == 0).sum() == 0
-    assert set(cleaned_X["Item_Fat_Content"].unique()).issubset(
-        {"Low Fat", "Regular", "Non-Edible"}
-    )
-    assert set(cleaned_X["Item_Category"].unique()).issubset({"FD", "DR", "NC"})
-    assert "Outlet_Age" in cleaned_X.columns
-    assert "MRP_Tier" in cleaned_X.columns
+    cleaner = RossmannCleanerAndFeatureEngineer()
+    cleaned_X = cleaner.fit_transform(X, y)
+
+    assert cleaned_X["CompetitionDistance"].isna().sum() == 0
+    assert cleaned_X["CompetitionOpenMonths"].isna().sum() == 0
+    assert cleaned_X["Promo2OpenMonths"].isna().sum() == 0
+    assert set(cleaned_X["StateHoliday"].unique()).issubset({"None", "Public", "Easter", "Christmas"})
+    for col in [
+        "Year",
+        "Month",
+        "Day",
+        "WeekOfYear",
+        "IsWeekend",
+        "CompetitionDistance_Log",
+        "IsPromo2Month",
+        "Store_Mean_Sales",
+        "Store_DOW_Mean",
+        "Store_Promo_Mean",
+        "Competition_Tier",
+    ]:
+        assert col in cleaned_X.columns
+        assert cleaned_X[col].isna().sum() == 0
 
 
 def test_saved_artifacts_and_live_inference():
@@ -52,7 +68,7 @@ def test_saved_artifacts_and_live_inference():
     assert PREPROCESSING_SUMMARY_PATH.exists()
     summary = json.loads(PREPROCESSING_SUMMARY_PATH.read_text(encoding="utf-8"))
     assert summary["total_missing_after"] == 0
-    assert summary["zero_visibility_anomalies_after"] == 0
+    assert summary["closed_store_rows_removed"] > 0
 
     assert (OUTPUTS_DIR / "model_comparison.csv").exists()
     assert (OUTPUTS_DIR / "ablation_comparison.csv").exists()
@@ -61,6 +77,13 @@ def test_saved_artifacts_and_live_inference():
     model_comp = pd.read_csv(OUTPUTS_DIR / "model_comparison.csv")
     assert len(model_comp) == 4
     assert {"Test_R2", "Test_RMSE", "Test_MAE", "Test_MAPE_Pct"}.issubset(model_comp.columns)
+    assert set(model_comp["Model"]) == {
+        "Random Forest Regressor",
+        "Decision Tree Regressor",
+        "KNN Regressor",
+        "Multiple Linear Regression",
+    }
+    assert float(model_comp["Test_R2"].max()) >= 0.90
 
     expected_plots = [
         "01_correlation_heatmap.png",
@@ -78,19 +101,22 @@ def test_saved_artifacts_and_live_inference():
     sample_row = pd.DataFrame(
         [
             {
-                "Item_Identifier": "FDX01",
-                "Item_Weight": 12.5,
-                "Item_Fat_Content": "Low Fat",
-                "Item_Visibility": 0.06,
-                "Item_Type": "Dairy",
-                "Item_MRP": 160.0,
-                "Outlet_Identifier": "OUT_LIVE",
-                "Outlet_Establishment_Year": 1999,
-                "Outlet_Size": "Medium",
-                "Outlet_Location_Type": "Tier 1",
-                "Outlet_Type": "Supermarket Type1",
-                "Outlet_Age": 14,
-                "Item_Category": "FD",
+                "Store": 1,
+                "DayOfWeek": 3,
+                "Date": "2015-07-15",
+                "Open": 1,
+                "Promo": 1,
+                "StateHoliday": "0",
+                "SchoolHoliday": 0,
+                "StoreType": "c",
+                "Assortment": "a",
+                "CompetitionDistance": 1270.0,
+                "CompetitionOpenSinceMonth": 9.0,
+                "CompetitionOpenSinceYear": 2008.0,
+                "Promo2": 0,
+                "Promo2SinceWeek": np.nan,
+                "Promo2SinceYear": np.nan,
+                "PromoInterval": np.nan,
             }
         ]
     )

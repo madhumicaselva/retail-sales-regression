@@ -1,6 +1,6 @@
-# Retail Sales Prediction Using Regression
+# Retail Sales Prediction Using Regression (Rossmann Store Sales)
 
-An end-to-end **Knowledge Discovery in Databases (KDD)** Data Mining project built in Python for predicting SKU-level retail outlet sales (`Item_Outlet_Sales`). It emphasizes reproducible preprocessing, quantifiable before-and-after ablation impact, interpretable regression benchmarks, 300 DPI visualizations, and an interactive Streamlit demo.
+An end-to-end **Knowledge Discovery in Databases (KDD)** Data Mining project built in Python for predicting daily store-level retail sales (`Sales`) across **1,017,209 real Rossmann store-day records** (`1,115` stores). It emphasizes reproducible leak-free preprocessing, quantifiable before-and-after ablation impact, interpretable regression & gradient-boosted benchmarks, 300 DPI visualizations, and an interactive Altair + Streamlit dashboard.
 
 ---
 
@@ -9,13 +9,14 @@ An end-to-end **Knowledge Discovery in Databases (KDD)** Data Mining project bui
 ```text
 retail-sales-regression/
 ├── data/
-│   ├── train.csv                    # Raw BigMart-schema dataset (8,500 rows)
-│   ├── preprocessed_sales.csv       # Cleaned, engineered & discretized dataset
+│   ├── rossmann_train.csv           # Raw Rossmann daily sales (1,017,209 rows)
+│   ├── rossmann_store.csv           # Store metadata (1,115 stores)
+│   ├── preprocessed_sales.csv       # Cleaned, engineered sample for dashboard EDA
 │   └── preprocessing_summary.json   # Before/after audit & SelectKBest rankings
 ├── notebooks/
 │   └── 01_eda_and_kdd_walkthrough.ipynb
 ├── src/
-│   ├── data_loader.py               # Dataset loader + deterministic 8,500-row fallback generator
+│   ├── data_loader.py               # Rossmann train + store merger
 │   ├── preprocessing.py             # Leak-free KDD preprocessing & feature selection pipeline
 │   ├── train_evaluate.py            # 4 regression models, 5-Fold CV & ablation study
 │   └── visualizations.py            # 6 publication-quality 300 DPI plots
@@ -28,10 +29,10 @@ retail-sales-regression/
 │   ├── linear_coefficients.csv      # Top positive & negative OLS coefficients
 │   ├── feature_importance.csv       # Random Forest feature importances
 │   ├── feature_rankings.csv         # F-regression & Mutual Information rankings
-│   ├── best_model_predictions.csv   # Test actuals, predictions & residuals
+│   ├── best_model_predictions.csv   # Test actuals, predictions & residuals sample
 │   ├── model_metadata.json          # Serialized summary metadata
 │   └── best_model.pkl               # Best fitted pipeline (joblib)
-├── app.py                           # 4-tab interactive Streamlit dashboard
+├── app.py                           # 4-tab interactive Altair + Streamlit dashboard
 ├── requirements.txt
 └── README.md
 ```
@@ -56,7 +57,7 @@ pip install -r requirements.txt
 python -m src.train_evaluate
 python -m src.visualizations
 ```
-> **Note:** If `data/train.csv` is not already present, `src/data_loader.py` automatically generates a realistic 8,500-row BigMart-schema dataset with missing values, inconsistent fat-content labels, and zero-visibility anomalies so the pipeline works out of the box.
+> **Note:** Ensure `data/rossmann_train.csv` and `data/rossmann_store.csv` are present in `data/`. `src/data_loader.py` merges both files into `1,017,209` store-day records across `1,115` stores.
 
 ### 3) Run automated tests
 ```bash
@@ -73,27 +74,26 @@ streamlit run app.py
 ## 3. KDD Methodology & Pipeline Impact
 
 ### Stage 1: Data Selection & Audit
-- **Schema:** BigMart Sales Prediction (`12` columns, `8,500` records).
+- **Schema:** Rossmann Store Sales (`18` merged columns, `1,017,209` records across `1,115` stores).
 - **Identified Raw Data Quality Defects:**
-  - `4,068` missing values (`Item_Weight`: `1,660`; `Outlet_Size`: `2,408`).
-  - `514` zero-value anomalies in `Item_Visibility` (physically impossible on retail shelves).
-  - `5` inconsistent label variants in `Item_Fat_Content` (`Low Fat`, `LF`, `low fat`, `Regular`, `reg`).
+  - `2,173,431` missing store metadata values (`CompetitionDistance`: `2,642`; `CompetitionOpenSince*`: `323,348` each; `Promo2Since*` / `PromoInterval`: `508,031` each).
+  - `172,817` closed-store days (`Open == 0`) plus `54` anomalous `Open == 1, Sales == 0` rows.
+  - Mixed-type `StateHoliday` values (`0`, `"0"`, `"a"`, `"b"`, `"c"`).
 
 ### Stage 2: Data Cleaning (`src/preprocessing.py`)
-All imputation statistics are fitted strictly on the **training split** inside `BigMartCleanerAndFeatureEngineer` to eliminate data leakage:
-1. **`Item_Weight`**: Imputed via hierarchical group mean (`Item_Identifier` -> `Item_Type` -> global mean), reducing missing counts from `1,660` to `0`.
-2. **`Outlet_Size`**: Imputed via conditional mode grouped by `Outlet_Type`, reducing missing counts from `2,408` to `0`.
-3. **`Item_Visibility`**: Replaced `0.0` entries (`514` rows) with item-group mean visibility.
-4. **`Item_Fat_Content`**: Normalized into `Low Fat`, `Regular`, and `Non-Edible` (for `NC` items).
+All imputation and historical baseline statistics are fitted strictly on the **training split** inside `RossmannCleanerAndFeatureEngineer` to eliminate data leakage:
+1. **Active Store Filtering & Target Leakage Removal**: Filtered to active store-days (`Open == 1 & Sales > 0` → `844,338` rows) and dropped `Customers`.
+2. **`CompetitionDistance` & Metadata**: Imputed missing `CompetitionDistance` using training median (`0` missing after) and encoded `Has_Competition_Info`, `CompetitionOpenMonths`, and `Promo2OpenMonths`.
+3. **`StateHoliday`**: Standardized into `None`, `Public`, `Easter`, and `Christmas`.
 
 ### Stage 3: Feature Engineering, Discretization & Transformation
-- **`Outlet_Age`**: Derived as `2013 - Outlet_Establishment_Year`.
-- **`Item_Category`**: Extracted broad SKU prefix (`FD` = Food, `DR` = Drinks, `NC` = Non-Consumable) from `Item_Identifier`.
-- **`MRP_Tier`** *(Exploratory Discretization)*: Binned `Item_MRP` into `Low`, `Medium`, `High`, and `Very High` price tiers.
-- **Encoding & Scaling**: `OneHotEncoder(handle_unknown="ignore")` for categorical attributes and `StandardScaler` for numerical predictors (`Item_Weight`, `Item_Visibility`, `Item_MRP`, `Outlet_Age`).
+- **Calendar Features**: Extracted `Year`, `Month`, `Day`, `WeekOfYear`, `DayOfYear`, `IsWeekend`, `IsMonthStart`, and `IsMonthEnd` from `Date`.
+- **Retail Interactions & Historical Baselines**: Derived `CompetitionDistance_Log`, `IsPromo2Month`, `Promo_x_Weekend`, `Promo_x_Store_Mean`, `Store_Mean_Sales`, `Store_DOW_Mean`, `Store_Promo_Mean`, and `Store_DOW_Promo_Mean`.
+- **`Competition_Tier`** *(Exploratory Discretization)*: Binned `CompetitionDistance` into `Very Close (<500m)`, `Nearby (0.5-2km)`, `Moderate (2-6km)`, and `Distant (>6km)`.
+- **Encoding & Scaling**: `OneHotEncoder(handle_unknown="ignore")` for categorical attributes and `StandardScaler` for numerical predictors.
 
-### Stage 4: Feature Selection (Data Reduction)
-- Evaluated all `36` encoded features using `SelectKBest(f_regression)` and `mutual_info_regression`.
-- Reduced dimensionality from **`36` -> `16` top predictors**, retaining `Item_MRP`, `Outlet_Type` indicators, `Outlet_Size` indicators, `Outlet_Location_Type`, `Outlet_Age`, `Item_Visibility`, and key `Item_Category`/`Item_Type` features.
+### Stage 4: Feature Selection & Modeling (`src/train_evaluate.py`)
+- Ranked all `36` encoded features using `SelectKBest(f_regression)` and `mutual_info_regression`.
+- Trained and cross-validated **Random Forest Regressor**, **Decision Tree Regressor**, **Multiple Linear Regression**, and **KNN Regressor** (with `SelectKBest(k=12)` for KD-tree speed).
 
 ---

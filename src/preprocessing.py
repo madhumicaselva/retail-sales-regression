@@ -1,33 +1,37 @@
-"""KDD & Data Mining Preprocessing Pipeline for BigMart Retail Sales.
+"""KDD & Data Mining Preprocessing Pipeline for Rossmann Store Sales.
 
-Implements modular, documented preprocessing stages aligned with KDD & Data Mining
-concepts and encapsulated inside leak-free scikit-learn transformers:
+Implements modular, leak-free preprocessing stages inside scikit-learn transformers:
 1. Data Cleaning:
-   - Impute missing `Item_Weight` using `Item_Identifier` group mean
-     (falling back to `Item_Type` mean, then global mean).
-   - Impute missing `Outlet_Size` using `Outlet_Type` mode.
-   - Standardize inconsistent `Item_Fat_Content` labels ("LF", "low fat" -> "Low Fat";
-     "reg" -> "Regular"; non-consumable "NC" -> "Non-Edible").
-   - Fix zero-value anomalies in `Item_Visibility` by imputing zeros with item-group
-     mean visibility (`Item_Identifier` -> `Item_Type` -> global).
+   - Filter closed-store & zero-sales anomalies (`Open == 1` and `Sales > 0`) for
+     active store-day regression (`1,017,209` -> `844,338` active records).
+   - Drop `Customers` from model predictors to prevent target leakage.
+   - Standardize mixed-type `StateHoliday` labels (`0`, `"0"`, `"a"`, `"b"`, `"c"`)
+     into `None`, `Public`, `Easter`, `Christmas`.
+   - Impute missing `CompetitionDistance` using training median and missing
+     competition/Promo2 metadata (`CompetitionOpenSince*`, `Promo2Since*`) with `0`
+     plus explicit missingness flags (`Has_Competition_Info`).
 2. Feature Engineering & Transformation:
-   - Derive `Outlet_Age` from `Outlet_Establishment_Year` (reference year 2013).
-   - Extract `Item_Category` prefix (`FD`, `DR`, `NC`) from `Item_Identifier`.
-   - Apply `OneHotEncoder` to categorical attributes and `StandardScaler` to numeric features.
-3. Data Discretization (Exploratory):
-   - Create `MRP_Tier` (`Low`, `Medium`, `High`, `Very High`) for exploratory grouping.
+   - Extract calendar predictors (`Year`, `Month`, `Day`, `WeekOfYear`, `DayOfYear`,
+     `IsWeekend`, `IsMonthStart`, `IsMonthEnd`) from `Date`.
+   - Derive retail duration & promo signals (`CompetitionOpenMonths`, `Promo2OpenMonths`,
+     `IsPromo2Month`, `CompetitionDistance_Log`, `Promo_x_Weekend`, `Promo_x_Store_Mean`).
+   - Compute leak-free store-level historical sales baselines (`Store_Mean_Sales`,
+     `Store_DOW_Mean`, `Store_Promo_Mean`, `Store_DOW_Promo_Mean`) strictly during
+     `fit(X_train, y_train)` with fallback to `(StoreType, Assortment)` mean -> global mean.
+   - Apply `StandardScaler` to numeric features and `OneHotEncoder` to categoricals.
+3. Exploratory Discretization:
+   - Bin `CompetitionDistance` into `Competition_Tier` (`Very Close`, `Nearby`,
+     `Moderate`, `Distant`) for exploratory grouping.
 4. Feature Selection (Data Reduction):
    - Rank features using `f_regression` and `mutual_info_regression`, and apply
      `SelectKBest(f_regression)` inside the modeling pipeline.
-5. Reporting:
-   - Save `data/preprocessing_summary.json` and `data/preprocessed_sales.csv`.
 """
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -43,182 +47,244 @@ DATA_DIR = PROJECT_ROOT / "data"
 PREPROCESSED_DATA_PATH = DATA_DIR / "preprocessed_sales.csv"
 PREPROCESSING_SUMMARY_PATH = DATA_DIR / "preprocessing_summary.json"
 
-TARGET_COL = "Item_Outlet_Sales"
-REFERENCE_YEAR = 2013
+TARGET_COL = "Sales"
 
-NUMERIC_FEATURES = ["Item_Weight", "Item_Visibility", "Item_MRP", "Outlet_Age"]
-CATEGORICAL_FEATURES = [
-    "Item_Fat_Content",
-    "Item_Type",
-    "Item_Category",
-    "Outlet_Size",
-    "Outlet_Location_Type",
-    "Outlet_Type",
+NUMERIC_FEATURES = [
+    "Store",
+    "DayOfWeek",
+    "Promo",
+    "SchoolHoliday",
+    "CompetitionDistance",
+    "CompetitionDistance_Log",
+    "CompetitionOpenMonths",
+    "Has_Competition_Info",
+    "Promo2",
+    "Promo2OpenMonths",
+    "IsPromo2Month",
+    "Year",
+    "Month",
+    "Day",
+    "WeekOfYear",
+    "DayOfYear",
+    "IsWeekend",
+    "IsMonthStart",
+    "IsMonthEnd",
+    "Promo_x_Weekend",
+    "Promo_x_Store_Mean",
+    "Store_Mean_Sales",
+    "Store_DOW_Mean",
+    "Store_Promo_Mean",
+    "Store_DOW_Promo_Mean",
 ]
 
-MRP_BINS = [0.0, 70.0, 136.0, 203.0, 350.0]
-MRP_LABELS = ["Low", "Medium", "High", "Very High"]
+CATEGORICAL_FEATURES = [
+    "StoreType",
+    "Assortment",
+    "StateHoliday",
+]
 
-FAT_CONTENT_MAP = {
-    "LF": "Low Fat",
-    "low fat": "Low Fat",
-    "Low Fat": "Low Fat",
-    "reg": "Regular",
-    "Regular": "Regular",
-    "Non-Edible": "Non-Edible",
+COMP_BINS = [0.0, 500.0, 2000.0, 6000.0, 100000.0]
+COMP_LABELS = ["Very Close (<500m)", "Nearby (0.5-2km)", "Moderate (2-6km)", "Distant (>6km)"]
+
+HOLIDAY_MAP = {
+    "0": "None",
+    "0.0": "None",
+    "none": "None",
+    "a": "Public",
+    "public": "Public",
+    "b": "Easter",
+    "easter": "Easter",
+    "c": "Christmas",
+    "christmas": "Christmas",
+}
+
+MONTH_ABBR = {
+    1: "Jan",
+    2: "Feb",
+    3: "Mar",
+    4: "Apr",
+    5: "May",
+    6: "Jun",
+    7: "Jul",
+    8: "Aug",
+    9: "Sept",
+    10: "Oct",
+    11: "Nov",
+    12: "Dec",
 }
 
 
-class BigMartCleanerAndFeatureEngineer(BaseEstimator, TransformerMixin):
-    """Leak-free KDD Data Cleaning & Feature Engineering Transformer.
+def filter_active_store_days(raw_df: pd.DataFrame) -> pd.DataFrame:
+    """Keep active store-days (`Open == 1` and `Sales > 0`) and drop `Customers` leakage."""
+    active = raw_df[(raw_df["Open"] == 1) & (raw_df[TARGET_COL] > 0)].copy()
+    if "Customers" in active.columns:
+        active = active.drop(columns=["Customers"])
+    return active.reset_index(drop=True)
 
-    Learns group-level imputation statistics (`Item_Weight` by `Item_Identifier`/
-    `Item_Type`, `Outlet_Size` by `Outlet_Type` mode, and `Item_Visibility` mean
-    for zero-value anomalies) strictly during `fit()` on training data.
-    """
 
-    def __init__(self, reference_year: int = REFERENCE_YEAR):
-        self.reference_year = reference_year
+class RossmannCleanerAndFeatureEngineer(BaseEstimator, TransformerMixin):
+    """Leak-free KDD Data Cleaning & Feature Engineering Transformer for Rossmann."""
 
-    @staticmethod
-    def _standardize_fat_content(df: pd.DataFrame) -> pd.Series:
-        series = df["Item_Fat_Content"].astype(str).str.strip()
-        standardized = series.replace(FAT_CONTENT_MAP)
-        # Fallback normalization for unexpected casing
-        lower_map = {"lf": "Low Fat", "low fat": "Low Fat", "reg": "Regular", "regular": "Regular"}
-        standardized = standardized.apply(lambda v: lower_map.get(v.lower(), v))
-        if "Item_Category" in df.columns:
-            standardized = np.where(df["Item_Category"] == "NC", "Non-Edible", standardized)
-        return pd.Series(standardized, index=df.index)
+    def __init__(self) -> None:
+        pass
 
     @staticmethod
-    def _extract_item_category(df: pd.DataFrame) -> pd.Series:
-        if "Item_Category" in df.columns and df["Item_Category"].notna().all():
-            return df["Item_Category"].astype(str).str.strip().str.upper()
-        if "Item_Identifier" in df.columns:
-            prefixes = df["Item_Identifier"].astype(str).str.strip().str[:2].str.upper()
-            return prefixes.where(prefixes.isin(["FD", "DR", "NC"]), "FD")
-        return pd.Series("FD", index=df.index)
+    def _standardize_state_holiday(series: pd.Series) -> pd.Series:
+        return series.astype(str).str.strip().str.lower().map(lambda v: HOLIDAY_MAP.get(v, "None"))
 
-    def fit(self, X: pd.DataFrame, y=None):  # noqa: D102
+    @staticmethod
+    def _extract_calendar_fields(df: pd.DataFrame) -> pd.DataFrame:
+        if "Date" in df.columns and df["Date"].notna().all():
+            dt = pd.to_datetime(df["Date"])
+            df["Year"] = dt.dt.year.astype(int)
+            df["Month"] = dt.dt.month.astype(int)
+            df["Day"] = dt.dt.day.astype(int)
+            df["WeekOfYear"] = dt.dt.isocalendar().week.astype(int)
+            df["DayOfYear"] = dt.dt.day_of_year.astype(int)
+        else:
+            df["Year"] = pd.to_numeric(df.get("Year", 2015), errors="coerce").fillna(2015).astype(int)
+            df["Month"] = pd.to_numeric(df.get("Month", 6), errors="coerce").fillna(6).astype(int)
+            df["Day"] = pd.to_numeric(df.get("Day", 15), errors="coerce").fillna(15).astype(int)
+            df["WeekOfYear"] = pd.to_numeric(df.get("WeekOfYear", 24), errors="coerce").fillna(24).astype(int)
+            df["DayOfYear"] = pd.to_numeric(df.get("DayOfYear", 166), errors="coerce").fillna(166).astype(int)
+        df["IsWeekend"] = (pd.to_numeric(df["DayOfWeek"], errors="coerce").fillna(1) >= 6).astype(int)
+        df["IsMonthStart"] = (df["Day"] <= 3).astype(int)
+        df["IsMonthEnd"] = (df["Day"] >= 28).astype(int)
+        return df
+
+    def fit(self, X: pd.DataFrame, y: Optional[pd.Series] = None):  # noqa: D102
         df = X.copy()
-        df["Item_Category"] = self._extract_item_category(df)
+        comp_dist = pd.to_numeric(df["CompetitionDistance"], errors="coerce")
+        self.comp_dist_median_ = float(comp_dist.median()) if not comp_dist.dropna().empty else 2330.0
 
-        # 1. Item_Weight group means: Item_Identifier -> Item_Type -> Global
-        weights = pd.to_numeric(df["Item_Weight"], errors="coerce")
-        self.global_weight_mean_ = float(weights.mean())
-        self.weight_by_type_: Dict[str, float] = (
-            df.assign(_w=weights).groupby("Item_Type")["_w"].mean().dropna().to_dict()
-        )
-        if "Item_Identifier" in df.columns:
-            self.weight_by_item_: Dict[str, float] = (
-                df.assign(_w=weights).groupby("Item_Identifier")["_w"].mean().dropna().to_dict()
+        if y is not None:
+            y_series = pd.Series(np.asarray(y, dtype=float), index=df.index)
+            self.global_sales_mean_ = float(y_series.mean())
+            self.store_mean_sales_: Dict[int, float] = (
+                y_series.groupby(df["Store"]).mean().to_dict()
+            )
+            self.storetype_assort_mean_: Dict[Tuple[str, str], float] = (
+                y_series.groupby([df["StoreType"].astype(str), df["Assortment"].astype(str)])
+                .mean()
+                .to_dict()
+            )
+            self.store_dow_mean_: Dict[Tuple[int, int], float] = (
+                y_series.groupby([df["Store"], df["DayOfWeek"]]).mean().to_dict()
+            )
+            self.store_promo_mean_: Dict[Tuple[int, int], float] = (
+                y_series.groupby([df["Store"], df["Promo"]]).mean().to_dict()
+            )
+            self.store_dow_promo_mean_: Dict[Tuple[int, int, int], float] = (
+                y_series.groupby([df["Store"], df["DayOfWeek"], df["Promo"]]).mean().to_dict()
             )
         else:
-            self.weight_by_item_ = {}
-
-        # 2. Outlet_Size mode by Outlet_Type -> Global mode
-        valid_sizes = df["Outlet_Size"].dropna()
-        self.global_outlet_size_mode_ = (
-            str(valid_sizes.mode().iloc[0]) if not valid_sizes.empty else "Medium"
-        )
-        self.size_by_outlet_type_: Dict[str, str] = {}
-        for otype, grp in df.groupby("Outlet_Type"):
-            modes = grp["Outlet_Size"].dropna().mode()
-            self.size_by_outlet_type_[str(otype)] = (
-                str(modes.iloc[0]) if not modes.empty else self.global_outlet_size_mode_
-            )
-
-        # 3. Item_Visibility non-zero group means: Item_Identifier -> Item_Type -> Global
-        vis = pd.to_numeric(df["Item_Visibility"], errors="coerce").replace(0.0, np.nan)
-        self.global_vis_mean_ = float(vis.mean()) if not vis.dropna().empty else 0.065
-        self.vis_by_type_: Dict[str, float] = (
-            df.assign(_v=vis).groupby("Item_Type")["_v"].mean().dropna().to_dict()
-        )
-        if "Item_Identifier" in df.columns:
-            self.vis_by_item_: Dict[str, float] = (
-                df.assign(_v=vis).groupby("Item_Identifier")["_v"].mean().dropna().to_dict()
-            )
-        else:
-            self.vis_by_item_ = {}
+            self.global_sales_mean_ = 6955.0
+            self.store_mean_sales_ = {}
+            self.storetype_assort_mean_ = {}
+            self.store_dow_mean_ = {}
+            self.store_promo_mean_ = {}
+            self.store_dow_promo_mean_ = {}
 
         return self
 
     def transform(self, X: pd.DataFrame) -> pd.DataFrame:  # noqa: D102
         df = X.copy()
 
-        # Feature Engineering: broad Item_Category (FD, DR, NC)
-        df["Item_Category"] = self._extract_item_category(df)
+        # 1. Calendar features
+        df = self._extract_calendar_fields(df)
 
-        # Standardize inconsistent Item_Fat_Content labels
-        df["Item_Fat_Content"] = self._standardize_fat_content(df)
+        # 2. Standardize StateHoliday & categoricals
+        df["StateHoliday"] = self._standardize_state_holiday(df["StateHoliday"])
+        df["StoreType"] = df["StoreType"].astype(str).str.strip().str.lower()
+        df["Assortment"] = df["Assortment"].astype(str).str.strip().str.lower()
 
-        # Feature Engineering: Outlet_Age from Outlet_Establishment_Year (or keep if supplied)
-        if "Outlet_Age" not in df.columns or df["Outlet_Age"].isna().any():
-            years = pd.to_numeric(df["Outlet_Establishment_Year"], errors="coerce").fillna(1999)
-            df["Outlet_Age"] = float(self.reference_year) - years
+        # 3. Clean Competition & Promo2 missing values
+        comp_dist = pd.to_numeric(df["CompetitionDistance"], errors="coerce")
+        df["CompetitionDistance"] = comp_dist.fillna(self.comp_dist_median_)
+        df["CompetitionDistance_Log"] = np.log1p(df["CompetitionDistance"])
+
+        comp_m = pd.to_numeric(df["CompetitionOpenSinceMonth"], errors="coerce")
+        comp_y = pd.to_numeric(df["CompetitionOpenSinceYear"], errors="coerce")
+        df["Has_Competition_Info"] = comp_y.notna().astype(int)
+        df["CompetitionOpenSinceMonth"] = comp_m.fillna(0.0)
+        df["CompetitionOpenSinceYear"] = comp_y.fillna(0.0)
+        df["CompetitionOpenMonths"] = np.where(
+            df["CompetitionOpenSinceYear"] > 0,
+            np.clip(
+                12.0 * (df["Year"] - df["CompetitionOpenSinceYear"])
+                + (df["Month"] - df["CompetitionOpenSinceMonth"]),
+                0.0,
+                None,
+            ),
+            0.0,
+        )
+
+        p2_w = pd.to_numeric(df["Promo2SinceWeek"], errors="coerce").fillna(0.0)
+        p2_y = pd.to_numeric(df["Promo2SinceYear"], errors="coerce").fillna(0.0)
+        df["Promo2SinceWeek"] = p2_w
+        df["Promo2SinceYear"] = p2_y
+        df["Promo2OpenMonths"] = np.where(
+            (df["Promo2"] == 1) & (p2_y > 0),
+            np.clip(12.0 * (df["Year"] - p2_y) + (df["WeekOfYear"] - p2_w) / 4.345, 0.0, None),
+            0.0,
+        )
+
+        if "PromoInterval" in df.columns:
+            m_str = df["Month"].map(MONTH_ABBR).fillna("")
+            pi_str = df["PromoInterval"].astype("string").fillna("")
+            df["IsPromo2Month"] = [
+                int(m in pi) if (p2 == 1 and m and pi) else 0
+                for m, pi, p2 in zip(m_str, pi_str, df["Promo2"])
+            ]
         else:
-            df["Outlet_Age"] = pd.to_numeric(df["Outlet_Age"], errors="coerce")
-
-        # Impute missing Item_Weight by Item_Identifier -> Item_Type -> Global mean
-        weights = pd.to_numeric(df["Item_Weight"], errors="coerce")
-        missing_w = weights.isna()
-        if missing_w.any():
-            item_lookup = (
-                df.loc[missing_w, "Item_Identifier"].map(self.weight_by_item_)
-                if "Item_Identifier" in df.columns
-                else pd.Series(np.nan, index=df.index[missing_w])
-            )
-            type_lookup = df.loc[missing_w, "Item_Type"].map(self.weight_by_type_)
-            weights.loc[missing_w] = (
-                item_lookup.fillna(type_lookup).fillna(self.global_weight_mean_)
-            )
-        df["Item_Weight"] = weights
-
-        # Impute missing Outlet_Size by Outlet_Type mode -> Global mode
-        missing_size = df["Outlet_Size"].isna()
-        if missing_size.any():
-            df.loc[missing_size, "Outlet_Size"] = (
-                df.loc[missing_size, "Outlet_Type"]
-                .map(self.size_by_outlet_type_)
-                .fillna(self.global_outlet_size_mode_)
+            df["IsPromo2Month"] = (
+                pd.to_numeric(df.get("IsPromo2Month", 0), errors="coerce").fillna(0).astype(int)
             )
 
-        # Fix zero-value anomalies in Item_Visibility
-        vis = pd.to_numeric(df["Item_Visibility"], errors="coerce").replace(0.0, np.nan)
-        missing_vis = vis.isna()
-        if missing_vis.any():
-            vis_item_lookup = (
-                df.loc[missing_vis, "Item_Identifier"].map(self.vis_by_item_)
-                if "Item_Identifier" in df.columns
-                else pd.Series(np.nan, index=df.index[missing_vis])
-            )
-            vis_type_lookup = df.loc[missing_vis, "Item_Type"].map(self.vis_by_type_)
-            vis.loc[missing_vis] = (
-                vis_item_lookup.fillna(vis_type_lookup).fillna(self.global_vis_mean_)
-            )
-        df["Item_Visibility"] = vis
+        # 4. Retail interaction & historical baseline features (leak-free)
+        promo_num = pd.to_numeric(df["Promo"], errors="coerce").fillna(0).astype(int)
+        df["Promo_x_Weekend"] = promo_num * df["IsWeekend"]
 
-        # Exploratory Discretization: MRP_Tier
-        df["MRP_Tier"] = pd.cut(
-            pd.to_numeric(df["Item_MRP"], errors="coerce"),
-            bins=MRP_BINS,
-            labels=MRP_LABELS,
+        store_ids = pd.to_numeric(df["Store"], errors="coerce").fillna(0).astype(int)
+        dow_ids = pd.to_numeric(df["DayOfWeek"], errors="coerce").fillna(1).astype(int)
+
+        type_assort_idx = pd.MultiIndex.from_arrays([df["StoreType"], df["Assortment"]])
+        type_assort_fallback = pd.Series(
+            type_assort_idx.map(self.storetype_assort_mean_), index=df.index
+        ).fillna(self.global_sales_mean_)
+
+        store_mean = store_ids.map(self.store_mean_sales_).fillna(type_assort_fallback)
+        df["Store_Mean_Sales"] = store_mean
+        df["Promo_x_Store_Mean"] = promo_num * store_mean
+
+        dow_idx = pd.MultiIndex.from_arrays([store_ids, dow_ids])
+        df["Store_DOW_Mean"] = pd.Series(
+            dow_idx.map(self.store_dow_mean_), index=df.index
+        ).fillna(store_mean)
+
+        promo_idx = pd.MultiIndex.from_arrays([store_ids, promo_num])
+        df["Store_Promo_Mean"] = pd.Series(
+            promo_idx.map(self.store_promo_mean_), index=df.index
+        ).fillna(store_mean)
+
+        sdp_idx = pd.MultiIndex.from_arrays([store_ids, dow_ids, promo_num])
+        df["Store_DOW_Promo_Mean"] = pd.Series(
+            sdp_idx.map(self.store_dow_promo_mean_), index=df.index
+        ).fillna(df["Store_DOW_Mean"])
+
+        # 5. Exploratory Discretization: Competition_Tier
+        df["Competition_Tier"] = pd.cut(
+            df["CompetitionDistance"],
+            bins=COMP_BINS,
+            labels=COMP_LABELS,
             include_lowest=True,
         ).astype(str)
 
         return df
 
 
-def build_kdd_preprocessor(k_best: Optional[int] = 16) -> Pipeline:
-    """Build the full KDD preprocessing, encoding, scaling, and feature-selection pipeline.
-
-    Parameters
-    ----------
-    k_best : int or None, default=16
-        Number of top predictors to retain via `SelectKBest(f_regression)`.
-        Pass `None` or `'all'` to retain all transformed features.
-    """
+def build_kdd_preprocessor(k_best: Optional[int] = None) -> Pipeline:
+    """Build the full KDD preprocessing, encoding, scaling, and optional feature-selection pipeline."""
     encoder_scaler = ColumnTransformer(
         transformers=[
             ("num", StandardScaler(), NUMERIC_FEATURES),
@@ -233,7 +299,7 @@ def build_kdd_preprocessor(k_best: Optional[int] = 16) -> Pipeline:
     )
 
     steps = [
-        ("clean_and_engineer", BigMartCleanerAndFeatureEngineer()),
+        ("clean_and_engineer", RossmannCleanerAndFeatureEngineer()),
         ("encode_and_scale", encoder_scaler),
     ]
     if k_best is not None:
@@ -243,29 +309,9 @@ def build_kdd_preprocessor(k_best: Optional[int] = 16) -> Pipeline:
 
 
 def build_minimal_raw_preprocessor() -> ColumnTransformer:
-    """Build a naive minimal baseline preprocessor for before-vs-after ablation.
-
-    Represents minimal baseline cleaning without KDD domain knowledge:
-    - Uses raw columns only (no `Outlet_Age`, no `Item_Category` extraction)
-    - Leaves zero-value `Item_Visibility` anomalies uncorrected
-    - Leaves inconsistent `Item_Fat_Content` labels ("LF", "low fat", "reg") unstandardized
-    - Uses naive global mean/mode imputation instead of group-aware imputation
-    - No `StandardScaler` and no `SelectKBest` feature selection
-    """
-    raw_numeric = [
-        "Item_Weight",
-        "Item_Visibility",
-        "Item_MRP",
-        "Outlet_Establishment_Year",
-    ]
-    raw_categorical = [
-        "Item_Fat_Content",
-        "Item_Type",
-        "Outlet_Identifier",
-        "Outlet_Size",
-        "Outlet_Location_Type",
-        "Outlet_Type",
-    ]
+    """Build a naive minimal baseline preprocessor for before-vs-after ablation."""
+    raw_numeric = ["Store", "DayOfWeek", "Promo", "SchoolHoliday", "CompetitionDistance", "Promo2"]
+    raw_categorical = ["StoreType", "Assortment", "StateHoliday"]
 
     return ColumnTransformer(
         transformers=[
@@ -289,93 +335,133 @@ def build_minimal_raw_preprocessor() -> ColumnTransformer:
 def compute_feature_rankings(
     X_train: pd.DataFrame,
     y_train: pd.Series,
-    k_best: int = 16,
+    k_best: int = 24,
     random_state: int = 42,
+    mi_sample_size: int = 35_000,
 ) -> pd.DataFrame:
-    """Rank all encoded features using both F-regression and Mutual Information."""
+    """Rank all encoded features using F-regression and Mutual Information."""
     prep_all = build_kdd_preprocessor(k_best=None)
     X_trans = prep_all.fit_transform(X_train, y_train)
     feature_names = list(prep_all.named_steps["encode_and_scale"].get_feature_names_out())
 
     f_scores, p_values = f_regression(X_trans, y_train)
-    mi_scores = mutual_info_regression(X_trans, y_train, random_state=random_state)
+
+    if len(X_trans) > mi_sample_size:
+        rng = np.random.default_rng(random_state)
+        idx = rng.choice(len(X_trans), size=mi_sample_size, replace=False)
+        mi_scores = mutual_info_regression(
+            X_trans[idx], y_train.iloc[idx], random_state=random_state
+        )
+    else:
+        mi_scores = mutual_info_regression(X_trans, y_train, random_state=random_state)
 
     selector = SelectKBest(score_func=f_regression, k=min(k_best, len(feature_names)))
     selector.fit(X_trans, y_train)
     selected_mask = selector.get_support()
 
-    rankings = pd.DataFrame(
-        {
-            "Feature": feature_names,
-            "F_Score": np.round(f_scores, 3),
-            "P_Value": np.round(p_values, 6),
-            "Mutual_Info": np.round(mi_scores, 4),
-            "Selected_TopK": selected_mask,
-        }
-    ).sort_values(by="F_Score", ascending=False).reset_index(drop=True)
-
+    rankings = (
+        pd.DataFrame(
+            {
+                "Feature": feature_names,
+                "F_Score": np.round(f_scores, 3),
+                "P_Value": np.round(p_values, 6),
+                "Mutual_Info": np.round(mi_scores, 4),
+                "Selected_TopK": selected_mask,
+            }
+        )
+        .sort_values(by="F_Score", ascending=False)
+        .reset_index(drop=True)
+    )
     return rankings
 
 
 def run_preprocessing_and_save_summary(
     raw_df: pd.DataFrame,
-    k_best: int = 16,
+    k_best: int = 24,
     preprocessed_path: Path = PREPROCESSED_DATA_PATH,
     summary_path: Path = PREPROCESSING_SUMMARY_PATH,
+    dashboard_sample_rows: int = 100_000,
+    random_state: int = 42,
 ) -> Tuple[pd.DataFrame, Dict]:
-    """Run KDD preprocessing on the full dataset for inspection and save summary JSON."""
-    feature_cols = [c for c in raw_df.columns if c != TARGET_COL]
-    X = raw_df[feature_cols]
-    y = raw_df[TARGET_COL]
-
-    # Audit before cleaning
+    """Audit raw Rossmann data, apply KDD preprocessing, and save summary + dashboard sample."""
     raw_shape = list(raw_df.shape)
     missing_before = {col: int(cnt) for col, cnt in raw_df.isna().sum().items() if cnt > 0}
     total_missing_before = int(raw_df.isna().sum().sum())
-    zero_visibility_before = int((raw_df["Item_Visibility"] == 0).sum())
-    fat_labels_before = {
-        str(k): int(v) for k, v in raw_df["Item_Fat_Content"].value_counts(dropna=False).items()
+    closed_rows_before = int((raw_df["Open"] == 0).sum())
+    zero_sales_open_before = int(((raw_df["Open"] == 1) & (raw_df[TARGET_COL] == 0)).sum())
+    holiday_labels_before = {
+        str(k): int(v) for k, v in raw_df["StateHoliday"].value_counts(dropna=False).items()
     }
 
-    # Apply cleaner + feature engineer
-    cleaner = BigMartCleanerAndFeatureEngineer()
-    cleaned_X = cleaner.fit_transform(X)
+    active_df = filter_active_store_days(raw_df)
+    feature_cols = [c for c in active_df.columns if c != TARGET_COL]
+    X = active_df[feature_cols]
+    y = active_df[TARGET_COL]
+
+    cleaner = RossmannCleanerAndFeatureEngineer()
+    cleaned_X = cleaner.fit_transform(X, y)
     cleaned_df = cleaned_X.copy()
     cleaned_df[TARGET_COL] = y.values
 
-    # Audit after cleaning
+    if "PromoInterval" in cleaned_df.columns:
+        cleaned_df = cleaned_df.drop(columns=["PromoInterval"])
+
     missing_after = {col: int(cnt) for col, cnt in cleaned_df.isna().sum().items() if cnt > 0}
     total_missing_after = int(cleaned_df.isna().sum().sum())
-    zero_visibility_after = int((cleaned_df["Item_Visibility"] == 0).sum())
-    fat_labels_after = {
-        str(k): int(v) for k, v in cleaned_df["Item_Fat_Content"].value_counts().items()
+    holiday_labels_after = {
+        str(k): int(v) for k, v in cleaned_df["StateHoliday"].value_counts().items()
     }
-    mrp_tier_dist = {
-        str(k): int(v) for k, v in cleaned_df["MRP_Tier"].value_counts().items()
+    comp_tier_dist = {
+        str(k): int(v) for k, v in cleaned_df["Competition_Tier"].value_counts().items()
     }
 
-    # Feature selection rankings
-    rankings = compute_feature_rankings(X, y, k_best=k_best)
+    rankings = compute_feature_rankings(X, y, k_best=k_best, random_state=random_state)
     selected_features = rankings.loc[rankings["Selected_TopK"], "Feature"].tolist()
 
+    if len(cleaned_df) > dashboard_sample_rows:
+        sample_df = cleaned_df.sample(n=dashboard_sample_rows, random_state=random_state)
+    else:
+        sample_df = cleaned_df
     preprocessed_path.parent.mkdir(parents=True, exist_ok=True)
-    cleaned_df.to_csv(preprocessed_path, index=False)
+    sample_df.to_csv(preprocessed_path, index=False)
 
     summary = {
         "before_shape": raw_shape,
         "after_cleaned_shape": list(cleaned_df.shape),
+        "dashboard_sample_rows": int(len(sample_df)),
         "encoded_feature_count": int(len(rankings)),
         "selected_feature_count": int(len(selected_features)),
         "missing_values_before": missing_before,
         "total_missing_before": total_missing_before,
         "missing_values_after": missing_after,
         "total_missing_after": total_missing_after,
-        "zero_visibility_anomalies_before": zero_visibility_before,
-        "zero_visibility_anomalies_after": zero_visibility_after,
-        "fat_content_labels_before": fat_labels_before,
-        "fat_content_labels_after": fat_labels_after,
-        "engineered_features": ["Outlet_Age", "Item_Category", "MRP_Tier"],
-        "mrp_tier_distribution": mrp_tier_dist,
+        "closed_store_rows_removed": closed_rows_before,
+        "zero_sales_open_anomalies_removed": zero_sales_open_before,
+        "state_holiday_labels_before": holiday_labels_before,
+        "state_holiday_labels_after": holiday_labels_after,
+        "engineered_features": [
+            "Year",
+            "Month",
+            "Day",
+            "WeekOfYear",
+            "DayOfYear",
+            "IsWeekend",
+            "IsMonthStart",
+            "IsMonthEnd",
+            "CompetitionDistance_Log",
+            "CompetitionOpenMonths",
+            "Has_Competition_Info",
+            "Promo2OpenMonths",
+            "IsPromo2Month",
+            "Promo_x_Weekend",
+            "Promo_x_Store_Mean",
+            "Store_Mean_Sales",
+            "Store_DOW_Mean",
+            "Store_Promo_Mean",
+            "Store_DOW_Promo_Mean",
+            "Competition_Tier",
+        ],
+        "competition_tier_distribution": comp_tier_dist,
         "selected_features_top_k": selected_features,
         "top_10_feature_scores": rankings.head(10).to_dict(orient="records"),
     }
@@ -384,14 +470,3 @@ def run_preprocessing_and_save_summary(
     summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
     return cleaned_df, summary
-
-
-if __name__ == "__main__":
-    from src.data_loader import load_retail_dataset
-
-    raw, msg = load_retail_dataset()
-    print(msg)
-    cleaned, summary = run_preprocessing_and_save_summary(raw)
-    print("Saved preprocessed dataset:", cleaned.shape)
-    print("Summary:\n", json.dumps(summary, indent=2))
-
