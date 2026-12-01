@@ -1,15 +1,14 @@
-"""Model Training, 5-Fold Cross-Validation, and KDD Ablation Study.
+"""Model Training, 5-Fold Cross-Validation, and KDD Ablation Study for Rossmann.
 
-Trains and evaluates 4 regression models on the BigMart retail dataset:
-1. Multiple Linear Regression (with top positive/negative coefficients)
-2. Decision Tree Regressor (tuned max_depth to prevent overfitting)
-3. K-Nearest Neighbors (KNN) Regressor (tuned k on scaled features)
-4. Random Forest Regressor (ensemble benchmark + feature importance)
+Trains and evaluates the 4 core regression models on 844,338 active Rossmann store-day rows:
+1. Random Forest Regressor
+2. Decision Tree Regressor
+3. KNN Regressor
+4. Multiple Linear Regression
 
-Evaluates every model on both an 80/20 held-out test split and 5-Fold CV
-using R², RMSE, MAE, and MAPE (%). Also runs a Before-vs-After Preprocessing
-ablation study comparing minimally cleaned data against the full KDD pipeline,
-and saves the best-performing pipeline to `outputs/best_model.pkl`.
+Evaluates every model on both an 80/20 held-out test split (168,868 rows) and
+5-Fold CV using R², RMSE, MAE, and MAPE (%). Also runs a Before-vs-After
+preprocessing ablation study and saves the best pipeline to `outputs/best_model.pkl`.
 """
 
 from __future__ import annotations
@@ -22,16 +21,16 @@ import joblib
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import RandomForestRegressor
+from sklearn.linear_model import LinearRegression
 from sklearn.metrics import (
     mean_absolute_error,
     mean_absolute_percentage_error,
     mean_squared_error,
     r2_score,
 )
-from sklearn.model_selection import GridSearchCV, KFold, cross_validate, train_test_split
+from sklearn.model_selection import KFold, cross_validate, train_test_split
 from sklearn.neighbors import KNeighborsRegressor
 from sklearn.pipeline import Pipeline
-from sklearn.linear_model import LinearRegression
 from sklearn.tree import DecisionTreeRegressor
 
 from src.data_loader import load_retail_dataset
@@ -40,6 +39,7 @@ from src.preprocessing import (
     build_kdd_preprocessor,
     build_minimal_raw_preprocessor,
     compute_feature_rankings,
+    filter_active_store_days,
     run_preprocessing_and_save_summary,
 )
 
@@ -68,6 +68,7 @@ def evaluate_cv_5fold(
     X_train: pd.DataFrame,
     y_train: pd.Series,
     cv: KFold,
+    n_jobs: int = 1,
 ) -> Dict[str, float]:
     """Run 5-Fold Cross-Validation and return mean R², RMSE, MAE, and MAPE (%)."""
     scoring = {
@@ -82,7 +83,7 @@ def evaluate_cv_5fold(
         y_train,
         cv=cv,
         scoring=scoring,
-        n_jobs=-1,
+        n_jobs=n_jobs,
         error_score="raise",
     )
     return {
@@ -94,7 +95,7 @@ def evaluate_cv_5fold(
 
 
 def extract_selected_feature_names(fitted_pipeline: Pipeline) -> List[str]:
-    """Extract surviving feature names after ColumnTransformer + SelectKBest."""
+    """Extract surviving feature names after ColumnTransformer + optional SelectKBest."""
     prep = fitted_pipeline.named_steps["preprocessor"]
     ct = prep.named_steps["encode_and_scale"]
     all_names = list(ct.get_feature_names_out())
@@ -106,20 +107,23 @@ def extract_selected_feature_names(fitted_pipeline: Pipeline) -> List[str]:
 
 
 def run_training_and_evaluation(
-    k_best: int = 16,
+    k_best: int = 24,
     random_state: int = 42,
     outputs_dir: Path = OUTPUTS_DIR,
 ) -> Dict[str, Any]:
-    """Execute the complete training, 5-fold CV, and ablation study pipeline."""
+    """Execute the complete Rossmann training, 5-fold CV, and ablation study pipeline."""
     outputs_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Load dataset & save preprocessing summary
+    # 1. Load merged Rossmann dataset & save preprocessing summary
     raw_df, data_source_msg = load_retail_dataset()
-    _, prep_summary = run_preprocessing_and_save_summary(raw_df, k_best=k_best)
+    _, prep_summary = run_preprocessing_and_save_summary(
+        raw_df, k_best=k_best, random_state=random_state
+    )
 
-    feature_cols = [c for c in raw_df.columns if c != TARGET_COL]
-    X = raw_df[feature_cols]
-    y = raw_df[TARGET_COL]
+    active_df = filter_active_store_days(raw_df)
+    feature_cols = [c for c in active_df.columns if c != TARGET_COL]
+    X = active_df[feature_cols]
+    y = active_df[TARGET_COL]
 
     # 2. 80/20 Train-Test Split
     X_train, X_test, y_train, y_test = train_test_split(
@@ -128,97 +132,87 @@ def run_training_and_evaluation(
     cv = KFold(n_splits=5, shuffle=True, random_state=random_state)
 
     # Save training-set feature rankings (F-regression & Mutual Information)
-    rankings_df = compute_feature_rankings(X_train, y_train, k_best=k_best, random_state=random_state)
+    rankings_df = compute_feature_rankings(
+        X_train, y_train, k_best=k_best, random_state=random_state
+    )
     rankings_df.to_csv(outputs_dir / "feature_rankings.csv", index=False)
 
-    # 3. Define & Tune 4 Regression Models inside full KDD Pipelines
-    # (a) Multiple Linear Regression
+    # 3. Define the 4 Core Regression Models inside leak-free KDD Pipelines
+    rf_pipe = Pipeline(
+        steps=[
+            ("preprocessor", build_kdd_preprocessor(k_best=None)),
+            (
+                "model",
+                RandomForestRegressor(
+                    n_estimators=60,
+                    max_depth=20,
+                    min_samples_leaf=8,
+                    max_samples=0.40,
+                    max_features=0.70,
+                    random_state=random_state,
+                    n_jobs=-1,
+                ),
+            ),
+        ]
+    )
+
+    dt_pipe = Pipeline(
+        steps=[
+            ("preprocessor", build_kdd_preprocessor(k_best=None)),
+            (
+                "model",
+                DecisionTreeRegressor(
+                    max_depth=16,
+                    min_samples_leaf=15,
+                    random_state=random_state,
+                ),
+            ),
+        ]
+    )
+
+    knn_pipe = Pipeline(
+        steps=[
+            ("preprocessor", build_kdd_preprocessor(k_best=12)),
+            (
+                "model",
+                KNeighborsRegressor(
+                    n_neighbors=15,
+                    weights="distance",
+                    algorithm="kd_tree",
+                    leaf_size=40,
+                    n_jobs=-1,
+                ),
+            ),
+        ]
+    )
+
     lr_pipe = Pipeline(
         steps=[
-            ("preprocessor", build_kdd_preprocessor(k_best=k_best)),
+            ("preprocessor", build_kdd_preprocessor(k_best=None)),
             ("model", LinearRegression()),
         ]
     )
 
-    # (b) Decision Tree Regressor (tuned max_depth to prevent overfitting)
-    dt_base = Pipeline(
-        steps=[
-            ("preprocessor", build_kdd_preprocessor(k_best=k_best)),
-            ("model", DecisionTreeRegressor(random_state=random_state)),
-        ]
-    )
-    dt_search = GridSearchCV(
-        dt_base,
-        param_grid={
-            "model__max_depth": [3, 4, 5, 6, 7, 8, 10],
-            "model__min_samples_leaf": [10, 20, 35],
-        },
-        cv=cv,
-        scoring="neg_root_mean_squared_error",
-        n_jobs=-1,
-    )
-    dt_search.fit(X_train, y_train)
-    dt_pipe = dt_search.best_estimator_
-
-    # (c) K-Nearest Neighbors (KNN) Regressor (tuned k)
-    knn_base = Pipeline(
-        steps=[
-            ("preprocessor", build_kdd_preprocessor(k_best=k_best)),
-            ("model", KNeighborsRegressor()),
-        ]
-    )
-    knn_search = GridSearchCV(
-        knn_base,
-        param_grid={
-            "model__n_neighbors": [5, 9, 13, 17, 21, 27],
-            "model__weights": ["uniform", "distance"],
-        },
-        cv=cv,
-        scoring="neg_root_mean_squared_error",
-        n_jobs=-1,
-    )
-    knn_search.fit(X_train, y_train)
-    knn_pipe = knn_search.best_estimator_
-
-    # (d) Random Forest Regressor (ensemble benchmark)
-    rf_base = Pipeline(
-        steps=[
-            ("preprocessor", build_kdd_preprocessor(k_best=k_best)),
-            (
-                "model",
-                RandomForestRegressor(n_estimators=150, random_state=random_state, n_jobs=-1),
-            ),
-        ]
-    )
-    rf_search = GridSearchCV(
-        rf_base,
-        param_grid={
-            "model__max_depth": [6, 8, 10, 12],
-            "model__min_samples_leaf": [8, 15],
-        },
-        cv=cv,
-        scoring="neg_root_mean_squared_error",
-        n_jobs=-1,
-    )
-    rf_search.fit(X_train, y_train)
-    rf_pipe = rf_search.best_estimator_
-
-    models: Dict[str, Tuple[Pipeline, str]] = {
-        "Multiple Linear Regression": (lr_pipe, "Default OLS"),
+    models: Dict[str, Tuple[Pipeline, str, int]] = {
+        "Random Forest Regressor": (
+            rf_pipe,
+            "n_estimators=60, max_depth=20, min_samples_leaf=8, max_features=0.7",
+            1,
+        ),
         "Decision Tree Regressor": (
             dt_pipe,
-            f"max_depth={dt_search.best_params_['model__max_depth']}, "
-            f"min_samples_leaf={dt_search.best_params_['model__min_samples_leaf']}",
+            "max_depth=16, min_samples_leaf=15",
+            -1,
         ),
         "KNN Regressor": (
             knn_pipe,
-            f"k={knn_search.best_params_['model__n_neighbors']}, "
-            f"weights={knn_search.best_params_['model__weights']}",
+            "k=15, weights=distance, algorithm=kd_tree, top_k=12",
+            1,
         ),
-        "Random Forest Regressor": (
-            rf_pipe,
-            f"n_estimators=150, max_depth={rf_search.best_params_['model__max_depth']}, "
-            f"min_samples_leaf={rf_search.best_params_['model__min_samples_leaf']}",
+        "Multiple Linear Regression": (
+            lr_pipe,
+            "Default OLS",
+            -1,
         ),
     }
 
@@ -227,14 +221,14 @@ def run_training_and_evaluation(
     fitted_pipelines: Dict[str, Pipeline] = {}
     test_predictions: Dict[str, np.ndarray] = {}
 
-    for name, (pipe, param_desc) in models.items():
+    for name, (pipe, param_desc, cv_jobs) in models.items():
         pipe.fit(X_train, y_train)
         fitted_pipelines[name] = pipe
 
         y_pred = pipe.predict(X_test)
         test_predictions[name] = y_pred
         test_metrics = compute_regression_metrics(y_test, y_pred)
-        cv_metrics = evaluate_cv_5fold(pipe, X_train, y_train, cv=cv)
+        cv_metrics = evaluate_cv_5fold(pipe, X_train, y_train, cv=cv, n_jobs=cv_jobs)
 
         model_rows.append(
             {
@@ -251,106 +245,123 @@ def run_training_and_evaluation(
             }
         )
 
-    model_comp_df = pd.DataFrame(model_rows).sort_values(
-        by="Test_RMSE", ascending=True
-    ).reset_index(drop=True)
+    model_comp_df = (
+        pd.DataFrame(model_rows)
+        .sort_values(by="Test_RMSE", ascending=True)
+        .reset_index(drop=True)
+    )
     model_comp_df.to_csv(outputs_dir / "model_comparison.csv", index=False)
 
     # 5. Extract Multiple Linear Regression Top Positive/Negative Coefficients
     lr_fitted = fitted_pipelines["Multiple Linear Regression"]
     lr_features = extract_selected_feature_names(lr_fitted)
     lr_coefs = lr_fitted.named_steps["model"].coef_
-    coef_df = pd.DataFrame(
-        {
-            "Feature": lr_features,
-            "Coefficient": np.round(lr_coefs, 2),
-            "Abs_Coefficient": np.round(np.abs(lr_coefs), 2),
-            "Direction": np.where(lr_coefs >= 0, "Positive (+)", "Negative (-)"),
-        }
-    ).sort_values(by="Abs_Coefficient", ascending=False).reset_index(drop=True)
+    coef_df = (
+        pd.DataFrame(
+            {
+                "Feature": lr_features,
+                "Coefficient": np.round(lr_coefs, 2),
+                "Abs_Coefficient": np.round(np.abs(lr_coefs), 2),
+                "Direction": np.where(lr_coefs >= 0, "Positive (+)", "Negative (-)"),
+            }
+        )
+        .sort_values(by="Abs_Coefficient", ascending=False)
+        .reset_index(drop=True)
+    )
     coef_df.to_csv(outputs_dir / "linear_coefficients.csv", index=False)
 
     # 6. Extract Random Forest Feature Importances
     rf_fitted = fitted_pipelines["Random Forest Regressor"]
     rf_features = extract_selected_feature_names(rf_fitted)
     rf_imp = rf_fitted.named_steps["model"].feature_importances_
-    rf_imp_df = pd.DataFrame(
-        {
-            "Feature": rf_features,
-            "Importance": np.round(rf_imp, 4),
-            "Importance_Pct": np.round(rf_imp * 100.0, 2),
-        }
-    ).sort_values(by="Importance", ascending=False).reset_index(drop=True)
-    rf_imp_df.to_csv(outputs_dir / "feature_importance.csv", index=False)
+    imp_df = (
+        pd.DataFrame(
+            {
+                "Feature": rf_features,
+                "Importance": np.round(rf_imp, 4),
+                "Importance_Pct": np.round(rf_imp * 100.0, 2),
+            }
+        )
+        .sort_values(by="Importance", ascending=False)
+        .reset_index(drop=True)
+    )
+    imp_df.to_csv(outputs_dir / "feature_importance.csv", index=False)
 
     # 7. Before vs. After Preprocessing Ablation Comparison
-    # Compare Linear Regression & Decision Tree on minimally cleaned raw data
-    # vs. the full KDD preprocessed + feature-selected pipeline.
-    ablation_configs = [
+    ablation_before_configs = [
         (
             "Multiple Linear Regression",
-            "Before (Minimally Cleaned Raw)",
             Pipeline(
                 steps=[
                     ("preprocessor", build_minimal_raw_preprocessor()),
                     ("model", LinearRegression()),
                 ]
             ),
-        ),
-        (
-            "Multiple Linear Regression",
-            "After (Full KDD + SelectKBest)",
-            fitted_pipelines["Multiple Linear Regression"],
+            -1,
         ),
         (
             "Decision Tree Regressor",
-            "Before (Minimally Cleaned Raw)",
             Pipeline(
                 steps=[
                     ("preprocessor", build_minimal_raw_preprocessor()),
-                    ("model", DecisionTreeRegressor(max_depth=12, random_state=random_state)),
+                    ("model", DecisionTreeRegressor(max_depth=16, min_samples_leaf=15, random_state=random_state)),
                 ]
             ),
+            -1,
         ),
         (
-            "Decision Tree Regressor",
-            "After (Full KDD + SelectKBest)",
-            fitted_pipelines["Decision Tree Regressor"],
-        ),
-        (
-            "KNN Regressor",
-            "Before (Minimally Cleaned Raw)",
+            "Random Forest Regressor",
             Pipeline(
                 steps=[
                     ("preprocessor", build_minimal_raw_preprocessor()),
-                    ("model", KNeighborsRegressor(n_neighbors=5)),
+                    (
+                        "model",
+                        RandomForestRegressor(
+                            n_estimators=60,
+                            max_depth=20,
+                            min_samples_leaf=8,
+                            max_samples=0.40,
+                            max_features=0.70,
+                            random_state=random_state,
+                            n_jobs=-1,
+                        ),
+                    ),
                 ]
             ),
-        ),
-        (
-            "KNN Regressor",
-            "After (Full KDD + SelectKBest)",
-            fitted_pipelines["KNN Regressor"],
+            1,
         ),
     ]
 
+    comp_lookup = model_comp_df.set_index("Model").to_dict(orient="index")
     ablation_rows = []
-    for model_name, stage_label, pipe in ablation_configs:
-        if "Before" in stage_label:
-            pipe.fit(X_train, y_train)
-        pred = pipe.predict(X_test)
-        m = compute_regression_metrics(y_test, pred)
-        cv_m = evaluate_cv_5fold(pipe, X_train, y_train, cv=cv)
+    for model_name, before_pipe, cv_jobs in ablation_before_configs:
+        before_pipe.fit(X_train, y_train)
+        pred_before = before_pipe.predict(X_test)
+        m_before = compute_regression_metrics(y_test, pred_before)
+        cv_before = evaluate_cv_5fold(before_pipe, X_train, y_train, cv=cv, n_jobs=cv_jobs)
         ablation_rows.append(
             {
                 "Model": model_name,
-                "Stage": stage_label,
-                "Test_R2": m["R2"],
-                "Test_RMSE": m["RMSE"],
-                "Test_MAE": m["MAE"],
-                "Test_MAPE_Pct": m["MAPE_Pct"],
-                "CV_5Fold_R2": cv_m["CV_R2"],
-                "CV_5Fold_RMSE": cv_m["CV_RMSE"],
+                "Stage": "Before (Minimally Cleaned Raw)",
+                "Test_R2": m_before["R2"],
+                "Test_RMSE": m_before["RMSE"],
+                "Test_MAE": m_before["MAE"],
+                "Test_MAPE_Pct": m_before["MAPE_Pct"],
+                "CV_5Fold_R2": cv_before["CV_R2"],
+                "CV_5Fold_RMSE": cv_before["CV_RMSE"],
+            }
+        )
+        m_after = comp_lookup[model_name]
+        ablation_rows.append(
+            {
+                "Model": model_name,
+                "Stage": "After (Full KDD Pipeline)",
+                "Test_R2": m_after["Test_R2"],
+                "Test_RMSE": m_after["Test_RMSE"],
+                "Test_MAE": m_after["Test_MAE"],
+                "Test_MAPE_Pct": m_after["Test_MAPE_Pct"],
+                "CV_5Fold_R2": m_after["CV_5Fold_R2"],
+                "CV_5Fold_RMSE": m_after["CV_5Fold_RMSE"],
             }
         )
 
@@ -360,15 +371,21 @@ def run_training_and_evaluation(
     # 8. Select & Save Best Performing Pipeline to outputs/best_model.pkl
     best_model_name = str(model_comp_df.iloc[0]["Model"])
     best_pipeline = fitted_pipelines[best_model_name]
-    joblib.dump(best_pipeline, outputs_dir / "best_model.pkl")
+    joblib.dump(best_pipeline, outputs_dir / "best_model.pkl", compress=3)
 
-    # Save best model predictions & residuals for plotting and dashboard inspection
+    # Save a 5,000-row representative sample of test predictions for fast interactive diagnostics
     best_pred = test_predictions[best_model_name]
     preds_df = X_test.copy().reset_index(drop=True)
     preds_df["Actual_Sales"] = y_test.reset_index(drop=True)
     preds_df["Predicted_Sales"] = np.round(best_pred, 4)
-    preds_df["Residual_Error"] = np.round(preds_df["Actual_Sales"] - preds_df["Predicted_Sales"], 4)
-    preds_df.to_csv(outputs_dir / "best_model_predictions.csv", index=False)
+    preds_df["Residual_Error"] = np.round(
+        preds_df["Actual_Sales"] - preds_df["Predicted_Sales"], 4
+    )
+    if len(preds_df) > 5000:
+        preds_sample_df = preds_df.sample(n=5000, random_state=random_state).reset_index(drop=True)
+    else:
+        preds_sample_df = preds_df
+    preds_sample_df.to_csv(outputs_dir / "best_model_predictions.csv", index=False)
 
     # Save metadata JSON for Streamlit UI
     metadata = {
@@ -388,8 +405,8 @@ def run_training_and_evaluation(
         "model_comparison": model_comp_df,
         "ablation_comparison": ablation_df,
         "linear_coefficients": coef_df,
-        "feature_importance": rf_imp_df,
-        "predictions": preds_df,
+        "feature_importance": imp_df,
+        "predictions": preds_sample_df,
         "best_model_name": best_model_name,
         "metadata": metadata,
     }
